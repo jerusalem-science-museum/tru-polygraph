@@ -19,15 +19,12 @@ if getattr(sys, "frozen", False):
 else:
     APP_FOLDER = Path(__file__).resolve().parent
 CONFIG_PATH = APP_FOLDER / "config.toml"
-# The window icon is bundled inside the exe (extracted to _MEIPASS), not placed next to it.
 ICON_PATH = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)) / "polygraph.ico"
 OUTPUT_FOLDER = APP_FOLDER / "measurements"
 
 _NUMBER = (int, float)
 _REQUIRED_TYPES = {
-    "questions": list,
     "answer_choices": list,
-    "default_rest_seconds": int,
     "default_test_seconds": int,
     "min_question_gap_seconds": _NUMBER,
     "adc_reference_volts": _NUMBER,
@@ -57,12 +54,11 @@ def _load() -> dict:
             raise ValueError(f'The setting "{key}" is missing.')
         if not isinstance(settings[key], expected) or isinstance(settings[key], bool):
             raise ValueError(f'The setting "{key}" has the wrong type of value.')
-    for key, maximum in (("questions", None), ("answer_choices", 9)):
-        items = settings[key]
-        if not items or not all(isinstance(item, str) and item.strip() for item in items):
-            raise ValueError(f'"{key}" must be a non-empty list of non-empty text items.')
-        if maximum is not None and len(items) > maximum:
-            raise ValueError(f'"{key}" can have at most {maximum} items.')
+    choices = settings["answer_choices"]
+    if not choices or not all(isinstance(item, str) and item.strip() for item in choices):
+        raise ValueError('"answer_choices" must be a non-empty list of non-empty text items.')
+    if len(choices) > 9:
+        raise ValueError('"answer_choices" can have at most 9 items.')
     if settings["bpm_display_hold_seconds"] < 0:
         raise ValueError('"bpm_display_hold_seconds" must not be negative.')
     if settings["reconnect_interval_seconds"] <= 0:  # 0 would retry in a busy loop.
@@ -78,9 +74,7 @@ except (OSError, ValueError) as error:  # TOML syntax and encoding errors are Va
     messagebox.showerror("Configuration error", f"Could not load {CONFIG_PATH}\n\n{error}")
     sys.exit(1)
 
-QUESTION_TEXTS: tuple[str, ...] = tuple(_settings["questions"])
 ANSWER_CHOICES: tuple[str, ...] = tuple(_settings["answer_choices"])
-DEFAULT_REST_SECONDS: int = _settings["default_rest_seconds"]
 DEFAULT_TEST_SECONDS: int = _settings["default_test_seconds"]
 MIN_QUESTION_GAP_SECONDS: float = _settings["min_question_gap_seconds"]
 ADC_REFERENCE_VOLTS: float = _settings["adc_reference_volts"]

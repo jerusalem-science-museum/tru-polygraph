@@ -7,6 +7,7 @@ from pathlib import Path
 from tkinter import ttk
 
 import plotting
+from arduino import HANDS
 from plotting import DEFAULT_MARKS, MARK_KINDS
 
 CHECKBOX_LABELS = {"start": "Question start", "end": "Question end", "answer": "Answer"}
@@ -32,9 +33,19 @@ class GraphView(ttk.Frame):
         from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
 
         # Load before creating any widget, so a bad file leaves nothing behind in the parent.
-        self.recording = plotting.load_recording(voltage_csv)
+        self.recordings = plotting.load_recording_hands(voltage_csv)
+        self.recording = self.recordings[plotting.recording_identity(voltage_csv)[1]]
         super().__init__(parent)
         self.subject_name = subject_name
+        if len(self.recordings) > 1:
+            hands = ttk.Frame(self)
+            hands.pack(side="top", fill="x", pady=(0, 4))
+            self.hand_var = tk.StringVar(self, value=self.recording.hand)
+            for hand in HANDS:
+                ttk.Radiobutton(
+                    hands, text=f"{hand.title()} hand", value=hand, variable=self.hand_var,
+                    command=self.switch_hand,
+                ).pack(side="left", padx=(0, 10))
 
         controls = ttk.Frame(self)
         controls.pack(side="top", fill="x", pady=(0, 4))
@@ -54,9 +65,9 @@ class GraphView(ttk.Frame):
 
         self.figure = plotting.plot_examination(self.recording, self.shown_marks(), subject_name)
         self.canvas = FigureCanvasTkAgg(self.figure, master=self)
-        toolbar = NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False)
-        toolbar.update()
-        toolbar.pack(side="bottom", fill="x")
+        self.toolbar = NavigationToolbar2Tk(self.canvas, self, pack_toolbar=False)
+        self.toolbar.update()
+        self.toolbar.pack(side="bottom", fill="x")
         widget = self.canvas.get_tk_widget()
         # Request a small size so the surrounding pane, not the figure's 13x8 inches, sets the size.
         widget.configure(width=400, height=300)
@@ -73,6 +84,20 @@ class GraphView(ttk.Frame):
 
     def shown_marks(self) -> frozenset[str]:
         return frozenset(kind for kind, var in self.mark_vars.items() if var.get())
+
+    def switch_hand(self) -> None:
+        xlim = self.figure.axes[0].get_xlim()
+        self.recording = self.recordings[self.hand_var.get()]
+        self.figure = plotting.plot_examination(self.recording, self.shown_marks(), self.subject_name)
+        self.figure.axes[0].set_xlim(xlim)
+        self.canvas.figure = self.figure
+        self.figure.set_canvas(self.canvas)
+        size = self.canvas.get_tk_widget()
+        self.figure.set_size_inches(
+            size.winfo_width() / self.figure.dpi, size.winfo_height() / self.figure.dpi, forward=False
+        )
+        self.toolbar.update()
+        self.canvas.draw_idle()
 
     def redraw_marks(self) -> None:
         plotting.set_marks(self.figure, self.recording, self.shown_marks())

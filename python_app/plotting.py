@@ -19,6 +19,8 @@ from pathlib import Path
 
 from bidi import get_display
 
+from arduino import HANDS
+from question_sets import BASELINE
 from records import QUESTIONS_COLUMNS, SHARED_QUESTIONS_FILENAME
 
 # Matplotlib warns if a redraw happens while the pane is very narrow, e.g. mid-resize. Harmless.
@@ -68,6 +70,8 @@ class Recording:
     questions: list[QuestionMarks] = field(default_factory=list)
     questions_source: Path | None = None  # File the questions came from; None if none found.
     questions_note: str = ""  # Operator-readable remark about the questions, empty if all is well.
+    hand: str | None = None
+    session_end: float | None = None
 
 
 def display_name(stem: str) -> str:
@@ -141,7 +145,8 @@ def load_recording(voltage_csv: str | Path) -> Recording:
     voltage_csv = Path(voltage_csv)
     if not voltage_csv.stem.endswith(_VOLTAGE_SUFFIX):
         raise ValueError(f"{voltage_csv.name} is not a voltage file (expected <name>_voltage.csv)")
-    stem = voltage_csv.stem[: -len(_VOLTAGE_SUFFIX)]
+    signal_stem = voltage_csv.stem[: -len(_VOLTAGE_SUFFIX)]
+    stem, hand = recording_identity(voltage_csv)
     folder = voltage_csv.parent
 
     times: list[float] = []
@@ -160,14 +165,14 @@ def load_recording(voltage_csv: str | Path) -> Recording:
                 raise ValueError(
                     f"{voltage_csv.name} has an invalid value on line {reader.line_num}"
                 ) from None
-    if not times:
+    if not times and hand is None:
         raise ValueError(f"{voltage_csv.name} contains no samples")
 
     # Heart-rate readings are optional; bpm == 0 (not locked) becomes a gap.
     bpm_times: list[float] = []
     bpm_values: list[float] = []
     bpm_states: list[str] = []
-    bpm_csv = folder / f"{stem}_bpm.csv"
+    bpm_csv = folder / f"{signal_stem}_bpm.csv"
     if bpm_csv.exists():
         with bpm_csv.open("r", newline="", encoding="utf-8-sig") as file:
             reader = csv.DictReader(file)
@@ -194,7 +199,42 @@ def load_recording(voltage_csv: str | Path) -> Recording:
         questions=questions,
         questions_source=source,
         questions_note=note,
+        hand=hand,
     )
+
+
+def recording_identity(voltage_csv: Path) -> tuple[str, str | None]:
+    signal_stem = voltage_csv.stem.removesuffix(_VOLTAGE_SUFFIX)
+    stem, _, suffix = signal_stem.rpartition("_")
+    if suffix in HANDS and _STEM_TIMESTAMP.search(stem):
+        return stem, suffix
+    return signal_stem, None
+
+
+def load_recording_hands(voltage_csv: Path) -> dict[str | None, Recording]:
+    selected = load_recording(voltage_csv)
+    recordings = {selected.hand: selected}
+    if selected.hand is not None:
+        for hand in HANDS:
+            path = selected.folder / f"{selected.stem}_{hand}_voltage.csv"
+            if hand != selected.hand and path.is_file():
+                recordings[hand] = load_recording(path)
+        end = max(max(recording.times, default=0.0) for recording in recordings.values())
+        for recording in recordings.values():
+            recording.session_end = end
+    return recordings
+
+
+def break_trace(times, values, max_gap):
+    """Prevent lines across intervals when only the other hand was recording."""
+    plot_times, plot_values = [], []
+    for time_s, value in zip(times, values):
+        if plot_times and time_s - plot_times[-1] > max_gap:
+            plot_times.append(plot_times[-1])
+            plot_values.append(float("nan"))
+        plot_times.append(time_s)
+        plot_values.append(value)
+    return plot_times, plot_values
 
 
 def _truth_color(truth: str) -> str:
@@ -231,8 +271,7 @@ def plot_examination(recording: Recording, marks=DEFAULT_MARKS, subject_name: st
     axis, bpm_axis = figure.subplots(2, 1, sharex=True, gridspec_kw={"height_ratios": [3, 2]})
 
     axis.plot(
-        recording.times,
-        recording.conductance,
+        *break_trace(recording.times, recording.conductance, 0.1),
         color="#195a8a",
         linewidth=1.0,
         label="Skin conductance (20 ms mains-cancelling average + 5 Hz low-pass)",
@@ -250,8 +289,7 @@ def plot_examination(recording: Recording, marks=DEFAULT_MARKS, subject_name: st
 
     if any(value == value for value in recording.bpm_values):  # any non-NaN value
         bpm_axis.plot(
-            recording.bpm_times,
-            recording.bpm_values,
+            *break_trace(recording.bpm_times, recording.bpm_values, 2.0),
             color="#b3261e",
             linewidth=1.2,
             drawstyle="steps-post",
@@ -271,6 +309,8 @@ def plot_examination(recording: Recording, marks=DEFAULT_MARKS, subject_name: st
         )
 
     title = "Skin conductance and heart rate"
+    if recording.hand:
+        title += f" ({recording.hand} hand)"
     name = subject_name if subject_name is not None else display_name(recording.stem)
     if name:
         # Matplotlib draws characters in logical order, so a Hebrew name would come out
@@ -290,6 +330,8 @@ def plot_examination(recording: Recording, marks=DEFAULT_MARKS, subject_name: st
         bpm_axis.legend(loc="upper right", fontsize=8)
 
     set_marks(figure, recording, marks)
+    if recording.session_end is not None:
+        axis.set_xlim(0, max(0.1, recording.session_end))
     return figure
 
 
@@ -309,7 +351,8 @@ def set_marks(figure, recording: Recording, marks) -> None:
 
     shown = [kind for kind in MARK_KINDS if kind in marks]
     for question in recording.questions:
-        color = _truth_color(question.truth)
+        baseline = bool(recording.hand) and 1 <= question.number <= len(BASELINE)
+        color = _truth_color("Truth" if baseline else question.truth)
         label_time: float | None = None
         for kind in shown:  # In MARK_KINDS order, so the label ends on the latest kind shown.
             mark_time = question.time_of(kind)
@@ -327,8 +370,9 @@ def set_marks(figure, recording: Recording, marks) -> None:
                     gid=MARK_GID,
                 )
         if label_time is not None:
-            label = f"Question {question.number}"
-            if question.truth:
+            kind = "Baseline question" if baseline else "Question"
+            label = f"{kind} {question.number}"
+            if question.truth and not baseline:
                 label += f" — {question.truth}"
             axis.text(
                 label_time,
@@ -384,7 +428,8 @@ def png_path(recording: Recording, marks, default: bool) -> Path:
     """<stem>_plot.png for the automatic default image, else <stem>_plot_<kinds>.png."""
     if default:
         return recording.folder / f"{recording.stem}_plot.png"
-    return recording.folder / f"{recording.stem}_plot_{marks_suffix(marks)}.png"
+    hand = f"_{recording.hand}" if recording.hand else ""
+    return recording.folder / f"{recording.stem}{hand}_plot_{marks_suffix(marks)}.png"
 
 
 def save_png(recording: Recording, marks, path: str | Path, subject_name: str | None = None) -> Path:

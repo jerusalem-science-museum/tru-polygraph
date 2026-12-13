@@ -1,6 +1,6 @@
 # Releasing the app
 
-Publishing a GitHub release builds a single-file executable of the Python app and attaches it to that release. Nothing needs to be installed on the exhibit PC.
+Publishing a GitHub release builds a single-file executable of the Python app and attaches it to that release. The Windows ZIP contains the executable, tracked source, firmware, and documentation.
 
 ## Cut a release
 
@@ -10,7 +10,7 @@ Publishing a GitHub release builds a single-file executable of the Python app an
 
 ## Watch the build
 
-Open the **Actions** tab and select the "Build release binary" run. The "Set up job" step shows which Runner Image was used. The build takes a few minutes. When it succeeds, `polygraph-<tag>-windows.exe` appears under **Assets** on the release page, next to `polygraph-<tag>-arduino.zip` (the `arduino/polygraph/` sketch folder with its README, for uploading to the Arduino). If the run fails, open the failed step for the log; after fixing, re-run the job from the Actions tab (the upload overwrites an existing asset).
+Open the **Actions** tab and select the "Build release binary" run. The "Set up job" step shows which Runner Image was used. The build takes a few minutes. When it succeeds, `polygraph-<tag>-windows.exe` appears under **Assets** on the release page, next to `polygraph-<tag>-windows.zip` and `polygraph-<tag>-arduino.zip` (the `arduino/polygraph/` sketch folder with its README, for uploading to the Arduino). If the run fails, open the failed step for the log; after fixing, re-run the job from the Actions tab (the upload overwrites an existing asset).
 
 ## Rebuild an existing release
 

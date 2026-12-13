@@ -2,20 +2,12 @@
 # The app reports a clear error at startup if a setting is missing or invalid.
 
 # ------------------------------ Examination ------------------------------
-# Asked in this order. The examination moves on to classification after the last one.
-questions = [
-    "האם אכלת ארוחת בוקר הבוקר?",
-    "האם אי פעם העתקת במבחן?",
-    "האם אי פעם עברת כביש באור אדום?",
-    "האם צחצחת שיניים בוקר וערב כל יום בשבוע האחרון?",
-    "האם שוקולד הוא טעם הגלידה האהוב עליך?",
-]
+# The Hebrew question sets and their ordering are defined in question_sets.py.
 
 # Choices for the subject's answer, selected with keys 1, 2, 3, ... (at most 9).
 answer_choices = ["Yes", "No", "Undefined"]
 
-# Prefilled on the setup screen; the operator can change them there.
-default_rest_seconds = 30
+# Time limit for the five questions after baseline, editable on the setup screen.
 default_test_seconds = 300
 
 # GSR recovery time the operator should wait between questions.

@@ -1,7 +1,7 @@
-"""Polygraph examination app: GSR + heart-rate acquisition GUI for an Arduino (Uno/Nano).
+"""Polygraph examination app: GSR + heart-rate acquisition GUI for two Arduino boards.
 
 The serial protocol is described in arduino.py. GSR samples, heart-rate readings
-and question marks all share one Arduino-based clock (see PolygraphApp).
+and question marks all share the same pause-aware session clock.
 """
 
 from __future__ import annotations
@@ -14,18 +14,18 @@ import time
 import tkinter as tk
 import unicodedata
 from datetime import datetime
+from math import ceil
 from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import filedialog, messagebox, ttk
-
-import serial
-from serial import SerialException
 
 # The sibling modules sit next to this script; make them importable from any cwd.
 _APP_DIR = str(Path(__file__).resolve().parent)
 if _APP_DIR not in sys.path:
     sys.path.insert(0, _APP_DIR)
-from arduino import ADC_MAX, MicrosUnwrapper, detect_arduino, parse_line  # noqa: E402
+from arduino import ADC_MAX, HANDS, candidate_ports  # noqa: E402
+from hand_input import HandInput  # noqa: E402
+from question_sets import ADDRESS_QUESTION, AGE_QUESTION, BASELINE, examination_questions  # noqa: E402
 from records import (  # noqa: E402
     SHARED_QUESTIONS_FILENAME,
     BpmReading,
@@ -43,20 +43,15 @@ from config import (  # noqa: E402
     ANSWER_CHOICES,
     BPM_DISPLAY_HOLD_SECONDS,
     BPM_STALE_SECONDS,
-    DEFAULT_REST_SECONDS,
     DEFAULT_TEST_SECONDS,
     FLASH_MS,
-    GSR_READING_STALE_SECONDS,
     GSR_SHORT_MIN,
     ICON_PATH,
     LIE_FLASH_COLOR,
     MARK_DEBOUNCE_SECONDS,
     MIN_QUESTION_GAP_SECONDS,
     OUTPUT_FOLDER,
-    QUESTION_TEXTS,
-    RECONNECT_INTERVAL_SECONDS,
     SCREEN_CHANGE_LOCKOUT_SECONDS,
-    SERIAL_TIMEOUT_SECONDS,
     TRUTH_FLASH_COLOR,
     ZERO_WARNING_AFTER_SECONDS,
 )
@@ -224,73 +219,47 @@ class PolygraphApp(tk.Tk):
         super().__init__()
         OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
         self.title(f"Polygraph {VERSION}")
-        # default= also gives every Toplevel (recording viewer, dialogs) the icon.
-        # .ico works on Windows only; elsewhere keep Tk's default icon.
         try:
             self.iconbitmap(default=str(ICON_PATH))
         except tk.TclError:
             pass
         self.geometry("800x560")
-        self.minsize(700, 480)
+        self.minsize(760, 480)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         # Bound directly (not via bind_keys) so clear_screen() never removes it.
         for sequence in ("<Escape>", "<Control-q>", "<Control-Q>"):
             self.bind(sequence, self.unless_paused(lambda _event: self.on_close()))
 
-        self.connection: serial.Serial | None = None
-        self.port_name = ""
-        self.reader_thread: threading.Thread | None = None
-        self.stop_reader = threading.Event()  # Replaced for each reader (see start_reader).
-        self.serial_events: queue.Queue[tuple[str, object]] = queue.Queue()
-        self.connect_thread: threading.Thread | None = None
-        self.retry_after: str | None = None  # Scheduled automatic connection attempt.
-        self.error_details_label: ttk.Label | None = None  # Connection error screen only.
-        self.retry_note_label: ttk.Label | None = None
+        self.hands: dict[str, HandInput] = {}
+        self.assigned_ports: dict[str, str] = dict.fromkeys(HANDS, "")
+        self.serial_events = queue.Queue()
+        self.port_vars = {side: tk.StringVar() for side in HANDS}
+        self.question_texts: tuple[str, ...] = ()
+        self.last_session_sample_at: float | None = None
 
-        # Connection loss during an examination: everything on the operator side pauses
-        # (countdowns, keys, question gap) while the data keep real time. operator_clock()
-        # is PC time minus the paused time and drives the countdowns and the question gap.
         self.connection_lost = False
         self.loss_window: tk.Toplevel | None = None
-        self.loss_details_label: ttk.Label | None = None
         self.paused_at: float | None = None
         self.paused_total_s = 0.0
         self.answer_clock_at: dict[int, float] = {}  # Question number -> operator_clock() of its answer.
 
         self.subject_name = ""
         self.file_stem = ""
-        self.samples: list[Sample] = []
         self.questions: list[Question] = []
         self.pending_question: Question | None = None
         self.recording_started_at: float | None = None
         self.phase_started_at: float | None = None
         self.recording = False
         self.finished = False
-        self.zero_started_at: float | None = None
         self.zero_warning_active = False
-        self.last_valid_sample_at: float | None = None
         self.bad_line_count = 0
-        self.rest_seconds = DEFAULT_REST_SECONDS
         self.test_seconds = DEFAULT_TEST_SECONDS
         self.truth_index = 0
-        self.last_saved_paths: tuple[Path, Path] | None = None  # (voltage, bpm) of the last save.
+        self.last_saved_paths: dict[str, tuple[Path, Path]] | None = None
         self.questions_saved_to: Path | None = None  # questions.csv, or the fallback file.
 
-        # Time base: Arduino micros() unwrapped to 64 bit, shared by GSR and B lines.
-        # time_s = (unwrapped_us - anchor_us) / 1e6 + anchor_offset_s, where the anchor
-        # is the first sample after recording starts. Questions use the same clock.
-        self.unwrapper = MicrosUnwrapper()
-        self.anchor_us: int | None = None
-        self.anchor_offset_s = 0.0
-        self.last_sample_time_s = 0.0
-        self.last_sample_received_at = 0.0
-        self.bpm_readings: list[BpmReading] = []
-        self.latest_bpm: tuple[int, str, float] | None = None  # (bpm, state, received_at)
-        self.last_locked_bpm: tuple[int, float] | None = None  # (bpm, received_at), for the display hold.
         self.heart_label: ttk.Label | None = None
-        self.last_gsr_raw: int | None = None
-        self.last_gsr_in_range_at: float | None = None  # Last sample with 0 < raw < GSR_SHORT_MIN.
-        self.sensor_status_labels: dict[str, tk.Label] = {}  # Setup screen only.
+        self.live_labels: dict[str, ttk.Label] = {}
         self.key_bindings: list[tuple[str, str]] = []  # (sequence, funcid) on this window.
         self.answer_var = tk.StringVar(value="")
         self.truth_var = tk.StringVar(value="")
@@ -302,7 +271,6 @@ class PolygraphApp(tk.Tk):
 
         self.style = ttk.Style(self)
         self.style.configure("Title.TLabel", font=("Segoe UI", 18, "bold"))
-        self.style.configure("Timer.TLabel", font=("Consolas", 30, "bold"))
         self.style.configure("Question.TLabel", font=("Segoe UI", 22, "bold"))
         self.container = ttk.Frame(self, padding=12)
         self.container.pack(fill="both", expand=True)
@@ -330,8 +298,7 @@ class PolygraphApp(tk.Tk):
                              background=self.q_neutral_bg, foreground="#1b5e20")
 
         self.after(50, self.process_serial_events)
-        self.show_connecting_screen()
-        self.start_connect()
+        self.show_setup_screen()
 
     def unless_paused(self, handler):
         """Wrap a key handler so it does nothing while a connection loss pauses the examination."""
@@ -380,178 +347,58 @@ class PolygraphApp(tk.Tk):
         for child in self.container.winfo_children():
             child.destroy()
 
-    def show_connecting_screen(self) -> None:
-        self.clear_screen()
-        ttk.Label(self.container, text="Connecting to Arduino", style="Title.TLabel").pack(pady=(60, 10))
-        ttk.Label(self.container, text="Checking serial ports and validating GSR data...").pack()
-        ttk.Progressbar(self.container, mode="indeterminate", length=320).pack(pady=14)
-        progress = self.container.winfo_children()[-1]
-        progress.start(12)
-        self.add_open_recording_button()
-
     def add_open_recording_button(self) -> None:
-        """Saved recordings can be viewed without the Arduino, so offer this on every
-        screen shown before an examination: connecting, connection error and setup."""
+        """Saved recordings can be viewed from setup without the boards."""
         ttk.Button(
             self.container, text="Open recording…", command=self.open_recording
         ).pack(side="bottom", pady=(0, 4))
 
-    def connection_needed(self) -> bool:
-        """True while the app should look for the Arduino: before an examination, or after a
-        connection loss during one. The truth and results screens no longer need it."""
-        return (
-            self.connection is None
-            and not self.finished
-            and (self.connection_lost or self.recording_started_at is None)
-        )
-
-    def start_connect(self) -> None:
-        """Run one detect_arduino() attempt in the background; never two at once."""
-        self.cancel_retry()
-        if not self.connection_needed():
+    def apply_ports(self) -> None:
+        ports = {side: self.port_vars[side].get().strip().upper() for side in HANDS}
+        if ports["right"] and ports["right"] == ports["left"]:
+            messagebox.showwarning("COM assignment", "Choose a different COM port for each hand.")
             return
-        if self.connect_thread is not None and self.connect_thread.is_alive():
-            return  # Its result arrives as a connected/connect_error event.
-        self.connect_thread = threading.Thread(target=self.connect_worker, daemon=True)
-        self.connect_thread.start()
+        # Stop all changed assignments before starting replacements, including port swaps.
+        for side, hand in list(self.hands.items()):
+            if hand.port != ports[side]:
+                hand.stop.set()
+                del self.hands[side]
+        self.assigned_ports = ports
+        for side, port in ports.items():
+            if port and side not in self.hands:
+                hand = self.hands[side] = HandInput(port)
+                threading.Thread(target=hand.read, args=(self.serial_events,), daemon=True).start()
+        self.update_live_display()
 
-    def schedule_retry(self) -> None:
-        self.cancel_retry()
-        self.retry_after = self.after(int(RECONNECT_INTERVAL_SECONDS * 1000), self.start_connect)
-
-    def cancel_retry(self) -> None:
-        if self.retry_after is not None:
-            self.after_cancel(self.retry_after)
-            self.retry_after = None
-
-    def connect_worker(self) -> None:
-        try:
-            connection, port = detect_arduino()
-            self.serial_events.put(("connected", (connection, port)))
-        except Exception as exc:
-            self.serial_events.put(("connect_error", str(exc)))
+    def refresh_ports(self) -> None:
+        ports = candidate_ports()
+        for side in HANDS:
+            current = self.port_vars[side].get()
+            self.port_boxes[side].configure(values=tuple(dict.fromkeys(["", *ports, current])))
 
     def process_serial_events(self) -> None:
+        active = {id(hand): side for side, hand in self.hands.items()}
         try:
-            while True:
-                event, payload = self.serial_events.get_nowait()
-                if event == "connected":
-                    connection, port = payload  # type: ignore[misc]
-                    if not self.connection_needed():
-                        connection.close()  # The examination ended while this attempt ran.
-                        continue
-                    self.connection, self.port_name = connection, port
-                    self.last_valid_sample_at = time.monotonic()
-                    self.start_reader()
-                    if self.connection_lost:
-                        self.resume_after_reconnect()
-                    else:
-                        self.show_setup_screen()
-                elif event == "connect_error":
-                    if not self.connection_needed():
-                        continue
-                    if self.connection_lost:
-                        self.update_loss_details(str(payload))
-                    else:
-                        self.show_connection_error(str(payload))
-                    self.schedule_retry()
-                elif event == "sample":
-                    arduino_us, raw_adc, received_at = payload  # type: ignore[misc]
-                    self.handle_sample(arduino_us, raw_adc, received_at)
-                elif event == "bpm":
-                    arduino_us, bpm, state, received_at = payload  # type: ignore[misc]
-                    self.handle_bpm(arduino_us, bpm, state, received_at)
-                elif event == "bad_line":
+            # Limit each pass so a backlog can't starve Tk controls.
+            for _ in range(2000):
+                hand, kind, received_at, payload = self.serial_events.get_nowait()
+                side = active.get(id(hand))
+                if side is None or hand.stop.is_set():
+                    continue
+                if kind == "gsr":
+                    self.handle_sample(hand, received_at, *payload)
+                elif kind == "bpm":
+                    self.handle_bpm(hand, received_at, *payload)
+                elif kind == "lost":
+                    self.handle_port_loss(hand, payload[0])
+                elif kind == "i2c":
+                    log_i2c_boot(f"{side} {hand.port} {payload[0]}")
+                elif kind == "bad_line" and self.recording:
                     self.bad_line_count += 1
-                elif event == "serial_error":
-                    self.handle_serial_error(str(payload))
         except queue.Empty:
             pass
-
-        self.update_heart_label()
-        self.update_sensor_status()
-        # Watch for silence while connected: during an examination, and on the setup screen.
-        watching = self.connection is not None and not self.connection_lost and (
-            self.recording or (self.recording_started_at is None and not self.finished)
-        )
-        if watching and self.last_valid_sample_at is not None:
-            silence = time.monotonic() - self.last_valid_sample_at
-            if silence > SERIAL_TIMEOUT_SECONDS:
-                self.handle_serial_error(
-                    f"No valid data were received for {silence:.1f} seconds. "
-                    "The Arduino may have been disconnected."
-                )
+        self.update_live_display()
         self.after(50, self.process_serial_events)
-
-    def start_reader(self) -> None:
-        # A fresh event per reader: an old reader that outlived close_serial()'s join must
-        # stay stopped (and silent) after a reconnect starts a new one.
-        self.stop_reader = threading.Event()
-        self.reader_thread = threading.Thread(
-            target=self.serial_reader, args=(self.stop_reader,), daemon=True
-        )
-        self.reader_thread.start()
-
-    def serial_reader(self, stop: threading.Event) -> None:
-        # Keep a local reference: close_serial() sets self.connection to None.
-        connection = self.connection
-        assert connection is not None
-        i2c_logged = False  # Once per connection, so a reconnect logs the new boot too.
-        while not stop.is_set():
-            try:
-                data = connection.readline()
-                if not data:
-                    continue
-                try:
-                    parsed = parse_line(data.decode("ascii", errors="strict"))
-                    received_at = time.monotonic()
-                    if parsed[0] == "gsr":
-                        self.serial_events.put(("sample", (parsed[1], parsed[2], received_at)))
-                    elif parsed[0] == "bpm":
-                        self.serial_events.put(
-                            ("bpm", (parsed[1], parsed[2], parsed[3], received_at))
-                        )
-                    elif not i2c_logged and parsed[1].startswith("i2c "):
-                        i2c_logged = True
-                        log_i2c_boot(parsed[1])
-                    # Other comment lines are dropped and are not counted as bad lines.
-                except (UnicodeDecodeError, ValueError):
-                    self.serial_events.put(("bad_line", None))
-            except (OSError, SerialException, TypeError, AttributeError) as exc:
-                # pyserial on Windows raises TypeError/AttributeError if the port
-                # is closed while readline() is blocked; that is a normal shutdown.
-                if not stop.is_set():
-                    self.serial_events.put(("serial_error", str(exc)))
-                return
-
-    def show_connection_error(self, details: str) -> None:
-        """Show (or refresh) the error screen; the app keeps retrying on its own."""
-        note = f"Retrying automatically... (last attempt {datetime.now():%H:%M:%S})"
-        label = self.error_details_label
-        if label is not None and label.winfo_exists():
-            label.config(text=details)  # Refresh in place, so retries don't flicker the screen.
-            if self.retry_note_label is not None:
-                self.retry_note_label.config(text=note)
-            return
-        self.clear_screen()
-        self.add_open_recording_button()
-        ttk.Button(self.container, text="Try again now", command=self.retry_connection).pack(side="bottom", pady=10)
-        ttk.Label(self.container, text="Arduino connection error", style="Title.TLabel").pack(pady=(30, 10))
-        self.retry_note_label = ttk.Label(self.container, text=note, foreground="#6a6a6a")
-        self.retry_note_label.pack(pady=(0, 4))
-        self.error_details_label = ttk.Label(
-            self.container,
-            text=details,
-            foreground="#a40000",
-            wraplength=640,
-            justify="center",
-        )
-        self.error_details_label.pack(pady=8)
-
-    def retry_connection(self) -> None:
-        if self.retry_note_label is not None and self.retry_note_label.winfo_exists():
-            self.retry_note_label.config(text="Retrying now...")
-        self.start_connect()
 
     def show_setup_screen(self) -> None:
         self.clear_screen()
@@ -562,25 +409,23 @@ class PolygraphApp(tk.Tk):
         )
         self.setup_start_button.pack(side="bottom", pady=(6, 4))
         ttk.Label(self.container, text="New Polygraph examination", style="Title.TLabel").pack(pady=(2, 6))
-        ttk.Label(self.container, text=f"Arduino connected on {self.port_name}", foreground="#167a35").pack(pady=(0, 6))
-
-        status = ttk.Frame(self.container)
-        status.pack(pady=(0, 8))
-        for column, heading in enumerate(("Sensor", "Detected", "Readings")):
-            ttk.Label(status, text=heading, font=("Segoe UI", 10, "bold")).grid(
-                row=0, column=column, sticky="w", padx=12
-            )
-        self.sensor_status_labels = {}
-        for row, (key, name) in enumerate((("hr", "Heart-rate sensor"), ("gsr", "GSR sensor")), start=1):
-            ttk.Label(status, text=name).grid(row=row, column=0, sticky="w", padx=12, pady=2)
-            for column, field in enumerate(("detected", "readings"), start=1):
-                label = tk.Label(status, text="", anchor="w")
-                label.grid(row=row, column=column, sticky="w", padx=12, pady=2)
-                self.sensor_status_labels[f"{key}_{field}"] = label
-        self.update_sensor_status()
-        ttk.Label(
-            self.container, text="Keep the hand with the heart-rate sensor still.", foreground="#6a6a6a"
-        ).pack(pady=(0, 6))
+        ttk.Label(self.container, text="Connect one board at a time to identify its COM port.").pack()
+        ports = ttk.Frame(self.container)
+        ports.pack(pady=4)
+        self.port_boxes = {}
+        self.live_labels = {}
+        for row, side in enumerate(HANDS):
+            self.port_vars[side].set(self.assigned_ports[side])
+            ttk.Label(ports, text=f"{side.title()} hand").grid(row=row, column=0, padx=5, sticky="w")
+            picker = ttk.Combobox(ports, textvariable=self.port_vars[side], width=8, state="readonly")
+            picker.grid(row=row, column=1, padx=5, pady=2)
+            self.port_boxes[side] = picker
+            label = self.live_labels[side] = ttk.Label(ports, width=59)
+            label.grid(row=row, column=2, padx=5, sticky="w")
+        ttk.Button(ports, text="Refresh COM ports", command=self.refresh_ports).grid(row=2, column=0, pady=4)
+        ttk.Button(ports, text="Apply assignments", command=self.apply_ports).grid(row=2, column=1, sticky="w")
+        self.refresh_ports()
+        self.apply_ports()
 
         form = ttk.Frame(self.container)
         form.pack()
@@ -589,15 +434,22 @@ class PolygraphApp(tk.Tk):
         self.name_entry.grid(row=0, column=1, padx=8, pady=3)
         self.name_entry.focus_set()
 
-        ttk.Label(form, text="Rest duration (seconds):").grid(row=1, column=0, sticky="e", padx=8, pady=3)
-        self.rest_entry = ttk.Entry(form, width=12)
-        self.rest_entry.insert(0, str(DEFAULT_REST_SECONDS))
-        self.rest_entry.grid(row=1, column=1, sticky="w", padx=8, pady=3)
-
-        ttk.Label(form, text="Question phase duration (seconds):").grid(row=2, column=0, sticky="e", padx=8, pady=3)
+        ttk.Label(form, text="Five-question time limit (seconds):").grid(row=1, column=0, sticky="e", padx=8, pady=3)
         self.test_entry = ttk.Entry(form, width=12)
         self.test_entry.insert(0, str(DEFAULT_TEST_SECONDS))
-        self.test_entry.grid(row=2, column=1, sticky="w", padx=8, pady=3)
+        self.test_entry.grid(row=1, column=1, sticky="w", padx=8, pady=3)
+
+        self.adult_choice = tk.StringVar(value="")
+        self.address_choice = tk.StringVar(value="")
+        for row, prompt, variable, choices in (
+            (2, AGE_QUESTION, self.adult_choice, ("Yes", "No")),
+            (3, ADDRESS_QUESTION, self.address_choice, ("Female", "Male")),
+        ):
+            ttk.Label(form, text=RLE + prompt + PDF).grid(row=row, column=0, sticky="e", padx=8, pady=3)
+            answers = ttk.Frame(form)
+            answers.grid(row=row, column=1, sticky="w")
+            for choice in choices:
+                ttk.Radiobutton(answers, text=choice, variable=variable, value=choice).pack(side="left")
 
         self.setup_start_button.configure(text="Start examination (Enter)")
         self.bind_keys({
@@ -665,67 +517,52 @@ class PolygraphApp(tk.Tk):
         return "break"
 
     def begin_examination(self) -> None:
-        name =self.name_entry.get().strip()
+        if any(self.port_vars[side].get() != self.assigned_ports[side] for side in HANDS):
+            messagebox.showwarning("COM assignment", "Apply the COM assignments before starting.")
+            return
+        if not all(side in self.hands and self.hands[side].streaming for side in HANDS):
+            messagebox.showwarning("Arduinos required", "Wait for valid GSR data from both assigned boards.")
+            return
+        if not self.adult_choice.get() or not self.address_choice.get():
+            messagebox.showwarning("Setup questions", "Answer both setup questions before starting.")
+            return
+        name = self.name_entry.get().strip()
         if not name:
             messagebox.showwarning("Missing name", "Enter the subject's name.")
             return
         try:
-            rest = int(self.rest_entry.get())
             test = int(self.test_entry.get())
-            if rest < 1 or test < 1:
+            if test < 1:
                 raise ValueError
         except ValueError:
-            messagebox.showwarning("Invalid duration", "Durations must be positive whole seconds.")
+            messagebox.showwarning("Invalid duration", "The time limit must be a positive whole number of seconds.")
             return
 
+        self.question_texts = examination_questions(
+            self.adult_choice.get() == "Yes", self.address_choice.get() == "Female"
+        )
         self.subject_name = name
         timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
         self.file_stem = f"{safe_filename(name)}_{timestamp}"
-        self.rest_seconds = rest
         self.test_seconds = test
-        self.samples.clear()
+        for hand in self.hands.values():
+            hand.samples.clear()
+            hand.bpm_readings.clear()
+            hand.zero_since = None
         self.questions.clear()
         self.pending_question = None
         self.bad_line_count = 0
-        self.bpm_readings.clear()
         self.answer_clock_at.clear()
-        self.anchor_us = None  # Re-anchored on the first sample of this recording.
-        self.last_sample_time_s = 0.0
         self.paused_at = None
         self.paused_total_s = 0.0
         self.recording_started_at = time.monotonic()
-        self.phase_started_at = self.operator_clock()
-        self.last_valid_sample_at = self.recording_started_at
+        self.last_session_sample_at = self.recording_started_at
+        self.phase_started_at = None
         self.recording = True
-        self.show_rest_screen()
-
-    def show_rest_screen(self) -> None:
-        self.clear_screen()
-        ttk.Label(self.container, text="Rest period", style="Title.TLabel").pack(pady=(30, 8))
-        ttk.Label(self.container, text="The subject should remain still and quiet.").pack(pady=4)
-        self.timer_label = ttk.Label(self.container, text="", style="Timer.TLabel")
-        self.timer_label.pack(pady=12)
-        self.heart_label = ttk.Label(self.container, text="", font=("Segoe UI", 14))
-        self.heart_label.pack(pady=4)
-        self.update_heart_label()
-        self.warning_label = tk.Label(self.container, text="", font=("Segoe UI", 12, "bold"))
-        self.warning_label.pack(pady=4)
-        self.update_rest_timer()
-
-    def update_rest_timer(self) -> None:
-        if not self.recording or self.finished or self.phase_started_at is None:
-            return
-        # operator_clock() stands still during a connection loss, so the countdown freezes.
-        remaining = max(0, self.rest_seconds - (self.operator_clock() - self.phase_started_at))
-        self.timer_label.config(text=f"{remaining:04.1f}")
-        if remaining <= 0:
-            self.show_question_screen()
-        else:
-            self.after(50, self.update_rest_timer)
+        self.show_question_screen()
 
     def show_question_screen(self) -> None:
         self.clear_screen()
-        self.phase_started_at = self.operator_clock()
 
         self.q_screen_active = True
         self.container.configure(style="Q.TFrame")
@@ -795,7 +632,7 @@ class PolygraphApp(tk.Tk):
         self.status_label.pack(side="left", padx=12)
         self.heart_label = ttk.Label(info_row, text="", font=("Segoe UI", 12), style="Q.TLabel")
         self.heart_label.pack(side="left", padx=12)
-        self.update_heart_label()
+        self.update_live_display()
         self.warning_label = tk.Label(self.container, text="", font=("Segoe UI", 12, "bold"), bg=self.q_bg)
         self.warning_label.pack(pady=2)
         self.mark_key_down = False
@@ -817,7 +654,7 @@ class PolygraphApp(tk.Tk):
 
     def show_question_text(self, label: ttk.Label, number: int) -> None:
         """Show the wording of question `number` on a large label, wrapped for its direction."""
-        text = QUESTION_TEXTS[number - 1]
+        text = self.question_texts[number - 1]
         if is_rtl(text):
             label.config(text=wrap_rtl(text, self.question_font, QUESTION_WRAP_PIXELS), wraplength=0)
         else:
@@ -856,25 +693,27 @@ class PolygraphApp(tk.Tk):
         self.save_answer()
 
     def update_test_timer(self) -> None:
-        if not self.recording or self.finished or self.phase_started_at is None:
+        if not self.recording or self.finished:
             return
-        elapsed = self.operator_clock() - self.phase_started_at  # Frozen during a connection loss.
-        remaining = max(0, self.test_seconds - elapsed)
-        minutes, seconds = divmod(int(remaining), 60)
-        self.test_timer_label.config(text=f"{minutes:02d}:{seconds:02d}")
         self.update_gap_label()
-        if remaining <= 0:
-            self.finish_measurement()
+        if self.phase_started_at is None:
+            self.test_timer_label.config(text="")
         else:
-            self.after(100, self.update_test_timer)
+            elapsed = self.operator_clock() - self.phase_started_at
+            remaining = max(0, self.test_seconds - elapsed)
+            minutes, seconds = divmod(ceil(remaining), 60)
+            self.test_timer_label.config(text=f"{minutes:02d}:{seconds:02d}")
+            if remaining <= 0 and not self.connection_lost:
+                self.finish_measurement()
+                return
+        self.after(100, self.update_test_timer)
 
     def update_gap_label(self) -> None:
         """Advisory counter (the question gap): time since the latest saved answer mark."""
         label = getattr(self, "gap_label", None)
-        if label is None or not label.winfo_exists() or self.phase_started_at is None:
+        if label is None or not label.winfo_exists():
             return
-        # Blank while an answer is pending, and before the first answer (the rest period
-        # already covered the first question).
+        # Blank while an answer is pending and before the first answer.
         answered_at = None
         if self.pending_question is None and self.questions:
             answered_at = self.answer_clock_at.get(self.questions[-1].number)
@@ -888,27 +727,22 @@ class PolygraphApp(tk.Tk):
         else:
             label.config(text=f"Since last answer: {since:.1f} s — wait", style="QGapWait.TLabel")
 
-    def operator_clock(self) -> float:
-        """PC monotonic time minus connection-loss pauses; stands still during a pause.
-
-        Drives the countdowns and the question gap only. The recorded data keep real time.
-        """
-        now = time.monotonic()
-        paused = self.paused_total_s + (now - self.paused_at if self.paused_at is not None else 0.0)
-        return now - paused
+    def operator_clock(self, now: float | None = None) -> float:
+        """PC monotonic time with the intervals when both streams were down removed."""
+        if now is None:
+            now = time.monotonic()
+        if self.paused_at is not None:
+            now = min(now, self.paused_at)
+        return now - self.paused_total_s
 
     def record_answer_mark(self, question: Question) -> None:
         question.answer_time_s = self.current_time_s()
         self.answer_clock_at[question.number] = self.operator_clock()
 
     def current_time_s(self) -> float:
-        """Arduino-based time since recording start, for the question and answer marks."""
-        now = time.monotonic()
-        if self.anchor_us is not None:
-            # Same Arduino-based clock as the samples: last sample time plus the
-            # PC time elapsed since that sample arrived.
-            return self.last_sample_time_s + (now - self.last_sample_received_at)
-        return now - self.recording_started_at  # No sample yet: fall back to PC time.
+        # Mark against the latest sample so a timeout detected after the last data
+        # cannot leave marks beyond the point where the recording pauses.
+        return max(0.0, self.operator_clock(self.last_session_sample_at) - self.recording_started_at)
 
     def waiting_status(self, number: int) -> str:
         return f"Waiting for question {number} — press Space when you start asking"
@@ -950,10 +784,12 @@ class PolygraphApp(tk.Tk):
         self.questions.append(question)
         self.pending_question = None  # Cleared first, so a repeated key cannot save twice.
         self.last_answer_saved_at = time.monotonic()
-        if len(self.questions) >= len(QUESTION_TEXTS):
+        if len(self.questions) >= len(self.question_texts):
             self.finish_measurement()
             return
         next_number = len(self.questions) + 1
+        if next_number == len(BASELINE) + 1:
+            self.phase_started_at = self.operator_clock()
         self.show_question_text(self.question_label, next_number)
         self.status_label.config(
             text=f"Saved: Question {question.number} = {answer}. {self.waiting_status(next_number)}"
@@ -1019,6 +855,8 @@ class PolygraphApp(tk.Tk):
         if self.pending_question is not None or not self.questions:
             return
         question = self.questions.pop()
+        if question.number == len(BASELINE):
+            self.phase_started_at = None
         question.answer = ""
         # It will be answered again, so its answer mark is cleared; start and end marks stay.
         question.answer_time_s = None
@@ -1030,146 +868,88 @@ class PolygraphApp(tk.Tk):
         self.status_label.config(text=f"Question {question.number} reopened — press {ANSWER_HINT}")
         self.focus_set()
 
-    def handle_sample(self, arduino_us: int, raw_adc: int, received_at: float) -> None:
-        self.last_valid_sample_at = received_at
-        self.last_gsr_raw = raw_adc
-        if 0 < raw_adc < GSR_SHORT_MIN:
-            self.last_gsr_in_range_at = received_at
-        unwrapped_us = self.unwrapper.unwrap(arduino_us)  # Keep unwrapping while idle.
-        if self.recording and self.recording_started_at is not None:
-            pc_time = received_at - self.recording_started_at
-            if self.anchor_us is None:
-                # First sample of the recording, or after a reconnect (the Arduino reset
-                # restarted micros()): anchor at the real elapsed time, so an outage shows as
-                # a gap and time is never compressed. max() keeps time from going backwards.
-                self.anchor_us = unwrapped_us
-                self.anchor_offset_s = max(pc_time, self.last_sample_time_s)
-            elapsed = (unwrapped_us - self.anchor_us) / 1e6 + self.anchor_offset_s
-            self.last_sample_time_s = elapsed
-            self.last_sample_received_at = received_at
-            voltage = raw_adc * ADC_REFERENCE_VOLTS / ADC_MAX
-            self.samples.append(Sample(elapsed, pc_time, arduino_us, raw_adc, voltage))
+    def handle_sample(self, hand: HandInput, received_at: float, arduino_us: int, raw_adc: int) -> None:
+        hand.last_sample_at = received_at
+        hand.raw_adc = raw_adc
+        if raw_adc == 0:
+            if hand.zero_since is None:
+                hand.zero_since = received_at
+        else:
+            hand.zero_since = None
+        if not self.recording or received_at < self.recording_started_at:
+            return
+        if self.connection_lost:
+            self.resume_after_reconnect(received_at)
+        self.last_session_sample_at = max(self.last_session_sample_at, received_at)
+        pc_time = received_at - self.recording_started_at
+        elapsed = self.operator_clock(received_at) - self.recording_started_at
+        voltage = raw_adc * ADC_REFERENCE_VOLTS / ADC_MAX
+        hand.samples.append(Sample(elapsed, pc_time, arduino_us, raw_adc, voltage, hand.connection_segment))
 
-            if raw_adc == 0:
-                if self.zero_started_at is None:
-                    self.zero_started_at = received_at
-                if received_at - self.zero_started_at >= ZERO_WARNING_AFTER_SECONDS:
-                    self.set_zero_warning(True)
-            else:
-                self.zero_started_at = None
-                self.set_zero_warning(False)
-
-    def handle_bpm(self, arduino_us: int, bpm: int, state: str, received_at: float) -> None:
-        unwrapped_us = self.unwrapper.unwrap(arduino_us)
-        self.latest_bpm = (bpm, state, received_at)
+    def handle_bpm(self, hand: HandInput, received_at: float, arduino_us: int, bpm: int, state: str) -> None:
+        hand.latest_bpm = (bpm, state, received_at)
         if state == "LOCKED" and bpm > 0:
-            self.last_locked_bpm = (bpm, received_at)
+            hand.last_locked_bpm = (bpm, received_at)
         elif state == "NO_SENSOR":
-            self.last_locked_bpm = None  # A sensor fault must not be followed by a held value.
-        self.update_heart_label()
-        if self.recording and self.recording_started_at is not None:
-            pc_time = received_at - self.recording_started_at
-            if self.anchor_us is not None:
-                time_s = (unwrapped_us - self.anchor_us) / 1e6 + self.anchor_offset_s
-            else:
-                time_s = pc_time  # No GSR sample yet: fall back to PC time.
-            self.bpm_readings.append(BpmReading(time_s, pc_time, arduino_us, bpm, state))
-
-    def update_heart_label(self) -> None:
-        label = self.heart_label
-        if label is not None and label.winfo_exists():
-            text, held = heart_rate_display(self.latest_bpm, self.last_locked_bpm, time.monotonic())
-            # An empty foreground falls back to the label's style colour.
-            label.config(text=text, foreground=HELD_BPM_COLOR if held else "")
-
-    def sensor_status(self) -> dict[str, tuple[bool, str]]:
-        """(ok, text) for each setup-screen status cell."""
-        now = time.monotonic()
-        status: dict[str, tuple[bool, str]] = {}
-
-        if self.latest_bpm is None or now - self.latest_bpm[2] > BPM_STALE_SECONDS:
-            status["hr_detected"] = (False, "No (no heart-rate data)")
-            status["hr_readings"] = (False, "No")
-        else:
-            bpm, state, _received_at = self.latest_bpm
-            if state == "NO_SENSOR":
-                status["hr_detected"] = (False, "No (check SDA/SCL wiring)")
-                status["hr_readings"] = (False, "No")
-            else:
-                status["hr_detected"] = (True, "Yes")
-                if state == "LOCKED" and bpm > 0:
-                    status["hr_readings"] = (True, f"Yes ({bpm} BPM)")
-                else:
-                    status["hr_readings"] = (False, f"No ({state.replace('_', ' ').lower()})")
-
-        if self.last_valid_sample_at is None or self.last_gsr_raw is None or (
-            now - self.last_valid_sample_at > SERIAL_TIMEOUT_SECONDS
+            hand.last_locked_bpm = None
+        if (
+            self.recording and not self.connection_lost and hand.streaming
+            and hand.last_sample_at >= self.recording_started_at
         ):
-            status["gsr_detected"] = (False, "No (no GSR data)")
-            status["gsr_readings"] = (False, "No")
-        else:
-            status["gsr_detected"] = (True, "Yes")
-            if self.last_gsr_in_range_at is not None and now - self.last_gsr_in_range_at <= GSR_READING_STALE_SECONDS:
-                volts = self.last_gsr_raw * ADC_REFERENCE_VOLTS / ADC_MAX
-                status["gsr_readings"] = (True, f"Yes ({volts:.2f} V)")
-            elif self.last_gsr_raw >= GSR_SHORT_MIN:
-                status["gsr_readings"] = (False, "No (maxed at 5 V, check wiring)")
-            else:
-                status["gsr_readings"] = (False, "No (0 V, check electrodes)")
-        return status
+            pc_time = received_at - self.recording_started_at
+            elapsed = self.operator_clock(min(received_at, hand.last_sample_at)) - self.recording_started_at
+            hand.bpm_readings.append(BpmReading(elapsed, pc_time, arduino_us, bpm, state))
 
-    def update_sensor_status(self) -> None:
-        labels = self.sensor_status_labels
-        if not labels or not next(iter(labels.values())).winfo_exists():
-            return  # Not on the setup screen.
-        for key, (ok, text) in self.sensor_status().items():
-            labels[key].config(text=text, fg="#167a35" if ok else "#a40000")
+    def hand_display(self, side: str, now: float) -> str:
+        hand = self.hands.get(side)
+        if hand is None:
+            return "Select a COM port"
+        if not hand.streaming:
+            return hand.status
+        volts = hand.raw_adc * ADC_REFERENCE_VOLTS / ADC_MAX
+        gsr = f"GSR {volts:.2f} V"
+        if hand.raw_adc == 0:
+            gsr += " (no contact)"
+        elif hand.raw_adc >= GSR_SHORT_MIN:
+            gsr += " (maxed)"
+        bpm, _held = heart_rate_display(hand.latest_bpm, hand.last_locked_bpm, now)
+        return f"{gsr}  |  {bpm}"
 
-    def set_zero_warning(self, active: bool) -> None:
-        if active == self.zero_warning_active:
-            return
-        self.zero_warning_active = active
+    def update_live_display(self) -> None:
+        now = time.monotonic()
+        displays = {side: self.hand_display(side, now) for side in HANDS}
+        for side, label in self.live_labels.items():
+            if label.winfo_exists():
+                label.configure(text=displays[side])
+        if self.heart_label is not None and self.heart_label.winfo_exists():
+            self.heart_label.configure(text="\n".join(f"{side.title()}: {displays[side]}" for side in HANDS))
         label = getattr(self, "warning_label", None)
-        if label is not None and label.winfo_exists():
-            if active:
-                label.config(
-                    text="WARNING: zero voltage — one finger may be disconnected",
-                    fg="white",
-                    bg="#c62828",
-                    padx=12,
-                    pady=3,
-                )
-            else:
-                label.config(text="", bg=self.q_bg if self.q_screen_active else self.cget("bg"), padx=0, pady=0)
-
-    def handle_serial_error(self, details: str) -> None:
-        if self.finished or self.connection_lost:
+        if not self.recording or label is None or not label.winfo_exists():
             return
-        self.close_serial()
-        if self.recording:
-            self.pause_for_connection_loss(details)
-        elif self.recording_started_at is None:  # Setup screen: look for the Arduino again.
-            self.show_connection_error(f"The Arduino connection was lost.\n\n{details}")
-            self.start_connect()
-        # Otherwise (truth classification) all data are in; the connection is no longer needed.
+        warnings = []
+        for side, hand in self.hands.items():
+            if not hand.streaming:
+                warnings.append(f"{side.title()} hand disconnected")
+            elif hand.zero_since is not None and now - hand.zero_since >= ZERO_WARNING_AFTER_SECONDS:
+                warnings.append(f"{side.title()} hand: zero GSR voltage")
+        self.zero_warning_active = bool(warnings)
+        label.configure(text=" | ".join(warnings), fg="white",
+                        bg="#c62828" if warnings else (self.q_bg if self.q_screen_active else self.cget("bg")))
 
-    def pause_for_connection_loss(self, details: str) -> None:
-        """Pause the examination (countdowns, keys, question gap) and reconnect in the background."""
-        self.connection_lost = True
-        self.paused_at = time.monotonic()
-        self.show_loss_bubble(details)
-        self.start_connect()
+    def handle_port_loss(self, hand: HandInput, details: str) -> None:
+        hand.connection_segment += 1
+        hand.last_sample_at = None
+        hand.latest_bpm = hand.last_locked_bpm = None
+        hand.zero_since = None
+        hand.status = "Disconnected - retrying"
+        if self.recording and not self.connection_lost and not any(h.streaming for h in self.hands.values()):
+            self.connection_lost = True
+            self.paused_at = self.last_session_sample_at
+            self.show_loss_bubble(details)
 
-    def resume_after_reconnect(self) -> None:
-        """Called once the reader runs on the new connection: re-anchor time and resume."""
-        # Opening the port reset the Arduino, so micros() restarted: unwrap from scratch and
-        # let the next sample re-anchor at the real elapsed recording time (handle_sample).
-        self.unwrapper = MicrosUnwrapper()
-        self.anchor_us = None
-        self.zero_started_at = None
-        if self.paused_at is not None:
-            self.paused_total_s += time.monotonic() - self.paused_at
-            self.paused_at = None
+    def resume_after_reconnect(self, received_at: float) -> None:
+        self.paused_total_s += max(0.0, received_at - self.paused_at)
+        self.paused_at = None
         self.connection_lost = False
         self.close_loss_bubble()
         self.focus_set()
@@ -1187,14 +967,13 @@ class PolygraphApp(tk.Tk):
         ttk.Label(frame, text="Connection lost", style="Title.TLabel", foreground="#a40000").pack(pady=(0, 8))
         ttk.Label(
             frame,
-            text="Reconnect the Arduino cable. Reconnecting...\nThe examination is paused.",
+            text="Both hands are disconnected.\nReconnect either Arduino to resume the examination.",
             font=("Segoe UI", 12),
             justify="center",
         ).pack(pady=(0, 8))
-        self.loss_details_label = ttk.Label(
+        ttk.Label(
             frame, text=details, foreground="#6a6a6a", wraplength=460, justify="center"
-        )
-        self.loss_details_label.pack(pady=(0, 12))
+        ).pack(pady=(0, 12))
         ttk.Button(frame, text="End examination", command=self.end_examination_from_bubble).pack()
         self.loss_window = bubble
 
@@ -1209,11 +988,6 @@ class PolygraphApp(tk.Tk):
             pass  # Not viewable yet; the key guards still pause the examination.
         bubble.focus_force()
 
-    def update_loss_details(self, details: str) -> None:
-        label = self.loss_details_label
-        if label is not None and label.winfo_exists():
-            label.config(text=f"{details}\n\nLast attempt {datetime.now():%H:%M:%S}")
-
     def close_loss_bubble(self) -> None:
         if self.loss_window is not None:
             try:
@@ -1222,7 +996,6 @@ class PolygraphApp(tk.Tk):
             except tk.TclError:
                 pass
         self.loss_window = None
-        self.loss_details_label = None
 
     def end_examination_from_bubble(self) -> None:
         """Stop reconnecting and finish as if the operator had finished early."""
@@ -1238,8 +1011,6 @@ class PolygraphApp(tk.Tk):
             return  # Else the Arduino came back during the dialog and the examination resumed.
         self.connection_lost = False
         self.paused_at = None
-        self.cancel_retry()
-        self.close_serial()  # In case a reconnect arrived during the dialog.
 
     def finish_measurement(self) -> None:
         if self.finished:
@@ -1253,6 +1024,9 @@ class PolygraphApp(tk.Tk):
             self.pending_question = None
 
         self.recording = False
+        self.connection_lost = False
+        self.paused_at = None
+        self.close_loss_bubble()
         if not self.questions:
             # Before the setup screen exists, so the Enter that closes this can't start an examination.
             messagebox.showinfo("Nothing saved", "No questions were answered, so nothing was saved.")
@@ -1267,25 +1041,26 @@ class PolygraphApp(tk.Tk):
         self.recording_started_at = None
         self.phase_started_at = None
         self.pending_question = None
-        self.samples.clear()
+        for hand in self.hands.values():
+            hand.samples.clear()
+            hand.bpm_readings.clear()
+            hand.zero_since = None
         self.questions.clear()
-        self.bpm_readings.clear()
         self.answer_clock_at.clear()
-        self.zero_started_at = None
-        self.set_zero_warning(False)
+        self.zero_warning_active = False
         self.close_loss_bubble()
         self.connection_lost = False
         self.paused_at = None
-        if self.connection is not None:
-            self.last_valid_sample_at = time.monotonic()
-            self.show_setup_screen()
-        else:  # Ended from the "Connection lost" window: look for the Arduino again.
-            self.show_connecting_screen()
-            self.start_connect()
+        self.show_setup_screen()
 
     def show_truth_screen(self) -> None:
         self.clear_screen()
-        self.truth_index = 0
+        self.truth_index = min(len(BASELINE), len(self.questions))
+        for question in self.questions[:self.truth_index]:
+            question.truth = "Truth"
+        if self.truth_index == len(self.questions):
+            self.finish_truth()
+            return
         # Swallow a held key: 1 and 2 also answered the question that led here.
         self.last_answer_saved_at = time.monotonic() + SCREEN_CHANGE_LOCKOUT_SECONDS
         # Bottom block is packed first so Tk reserves its space before the content.
@@ -1337,11 +1112,11 @@ class PolygraphApp(tk.Tk):
 
     def render_truth_question(self) -> None:
         question = self.questions[self.truth_index]
-        self.truth_progress_label.config(text=f"Question {self.truth_index + 1} of {len(self.questions)}")
+        self.truth_progress_label.config(text=f"Question {question.number} of {len(self.question_texts)}")
         self.show_question_text(self.truth_question_label, question.number)
         self.truth_answer_label.config(text=f"Subject's answer: {question.answer}")
         self.truth_var.set(question.truth)  # Shows the existing classification when going back.
-        self.truth_back_button.state(["!disabled"] if self.truth_index > 0 else ["disabled"])
+        self.truth_back_button.state(["!disabled"] if self.truth_index > len(BASELINE) else ["disabled"])
 
     def truth_debounced(self) -> bool:
         now = time.monotonic()
@@ -1396,7 +1171,7 @@ class PolygraphApp(tk.Tk):
             self.truth_flash_after = None
 
     def truth_back(self, _event: object | None = None) -> None:
-        if self.finished or self.truth_index <= 0 or self.truth_debounced():
+        if self.finished or self.truth_index <= len(BASELINE) or self.truth_debounced():
             return
         self.truth_index -= 1
         self.render_truth_question()
@@ -1405,8 +1180,20 @@ class PolygraphApp(tk.Tk):
         if self.finished:
             return
         self.finished = True
+        try:
+            self.save_files()
+        except OSError as error:
+            self.finished = False
+            if len(self.questions) <= len(BASELINE):
+                self.clear_screen()
+                ttk.Button(self.container, text="Retry saving examination", command=self.finish_truth).pack(pady=20)
+                messagebox.showerror("Could not save examination", str(error))
+                return
+            self.truth_index = len(self.questions) - 1
+            self.render_truth_question()
+            messagebox.showerror("Could not save examination", f"{error}\n\nChoose the last classification again to retry.")
+            return
         self.unbind_keys()
-        self.save_files()
         self.close_serial()
         self.show_results_screen()
 
@@ -1435,7 +1222,7 @@ class PolygraphApp(tk.Tk):
             from graph_view import GraphView  # Loads matplotlib; imported on first use only.
 
             assert self.last_saved_paths is not None
-            view = GraphView(parent, self.last_saved_paths[0], subject_name=self.subject_name, save_default_png=True)
+            view = GraphView(parent, self.last_saved_paths["right"][0], subject_name=self.subject_name, save_default_png=True)
         except Exception as error:  # The table and saved files must survive a graph failure.
             ttk.Label(
                 parent, text=f"The graph could not be drawn:\n{error}", foreground="#a40000", wraplength=500
@@ -1457,52 +1244,43 @@ class PolygraphApp(tk.Tk):
             wraplength=540,
             justify="center",
         ).pack(side="bottom", pady=(4, 0))
-        # PLACEHOLDER: remove this note once the prediction columns are real.
+        ttk.Label(parent, text="Examination summary", style="Title.TLabel").pack(pady=(4, 8))
+
         ttk.Label(parent, text="Prediction and certainty are random placeholders.", foreground="#6a6a6a").pack(
             side="bottom"
         )
-        ttk.Label(parent, text="Examination summary", style="Title.TLabel").pack(pady=(4, 8))
-
         rows = []
         for q in self.questions:
-            # PLACEHOLDER: replace with the classifier's output once it exists.
             prediction = random.choice(("Truth", "Lie"))
             certainty = f"{random.randint(50, 99)}%"
-            rows.append((q.number, QUESTION_TEXTS[q.number - 1], q.answer, q.truth, prediction, certainty))
+            rows.append((q.number, self.question_texts[q.number - 1], q.answer, q.truth, prediction, certainty))
         on_mouse_wheel = build_question_table(parent, rows)
         self.bind_keys({"<MouseWheel>": on_mouse_wheel})
         self.bind_letter_keys({"h": lambda _e: self.go_home()})
 
     def go_home(self) -> None:
         """Results screen: back to the setup screen for a new examination. The examination
-        is already saved and the port closed (finish_truth), so this reconnects first."""
+        is already saved and the ports are closed (finish_truth), so setup reconnects."""
         if not self.finished or self.recording_started_at is None:
             return  # Not on the results screen (or already left it).
         self.finished = False
+        self.hands.clear()
         self.last_saved_paths = None
         self.questions_saved_to = None
         self.truth_index = 0
-        # Sensor readings from the old connection must not show as live on the setup screen.
-        self.latest_bpm = None
-        self.last_locked_bpm = None
-        self.last_gsr_raw = None
-        self.last_gsr_in_range_at = None
-        # Opening the port resets the Arduino, so micros() restarts.
-        self.unwrapper = MicrosUnwrapper()
-        self.anchor_us = None
         try:
             self.state("normal")  # Undo the results screen's maximized window.
         except tk.TclError:
             pass
-        self.minsize(700, 480)
+        self.minsize(760, 480)
         self.geometry("800x560")
         self.discard_examination()  # Clears the examination data; with no connection it reconnects.
 
     def recording_stats(self) -> str:
-        return (
-            f"Valid samples: {len(self.samples):,}; heart-rate readings: {len(self.bpm_readings):,}; "
-            f"malformed serial lines ignored: {self.bad_line_count}"
-        )
+        return " | ".join(
+            f"{side.title()}: {len(hand.samples):,} GSR, {len(hand.bpm_readings):,} BPM"
+            for side, hand in self.hands.items()
+        ) + f" | malformed lines: {self.bad_line_count}"
 
     def questions_note(self) -> str:
         saved_to = self.questions_saved_to
@@ -1513,8 +1291,13 @@ class PolygraphApp(tk.Tk):
     def save_files(self) -> None:
         """Save a finished examination: its voltage and heart-rate files, and its questions
         appended to the shared questions file (or a fallback file if that can't be written)."""
-        self.last_saved_paths = save_examination(OUTPUT_FOLDER, self.file_stem, self.samples, self.bpm_readings)
-        rows = question_rows(self.file_stem, self.questions, QUESTION_TEXTS)
+        self.last_saved_paths = {
+            side: save_examination(
+                OUTPUT_FOLDER, f"{self.file_stem}_{side}", hand.samples, hand.bpm_readings
+            )
+            for side, hand in self.hands.items()
+        }
+        rows = question_rows(self.file_stem, self.questions, self.question_texts)
         while True:
             try:
                 self.questions_saved_to = append_shared_questions(OUTPUT_FOLDER, rows)
@@ -1544,20 +1327,11 @@ class PolygraphApp(tk.Tk):
         )
 
     def close_serial(self) -> None:
-        self.stop_reader.set()
-        # Let the reader leave readline() (timeout=0.25 s) before closing the port.
-        reader = getattr(self, "reader_thread", None)
-        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
-            reader.join(timeout=1.0)
-        if self.connection is not None and self.connection.is_open:
-            try:
-                self.connection.close()
-            except SerialException:
-                pass
-        self.connection = None
+        for hand in self.hands.values():
+            hand.stop.set()
 
     def on_close(self) -> None:
-        # Unsaved examination: rest, questions or truth classification (saved only when finished).
+        # Unsaved examination: questions or truth classification (saved only when finished).
         if self.recording_started_at is not None and not self.finished:
             if not messagebox.askyesno(
                 "Close examination",
@@ -1568,7 +1342,6 @@ class PolygraphApp(tk.Tk):
                 return
             self.recording = False
         self.finished = True
-        self.cancel_retry()
         self.close_serial()
         self.destroy()
 

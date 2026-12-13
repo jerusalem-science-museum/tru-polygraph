@@ -5,7 +5,7 @@ A science-museum exhibit where an operator asks a visitor (the subject) a fixed 
 ## Language
 
 **Examination**:
-One subject's full session: a rest period, the questions, and the truth classification afterwards.
+One subject's baseline questions, five timed questions, and truth classification afterwards.
 _Avoid_: Test, session, measurement
 
 **Operator**:

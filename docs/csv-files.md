@@ -2,6 +2,18 @@
 
 Source of truth: [python_app/records.py](../python_app/records.py) (`save_examination()`, `question_rows()`, `append_shared_questions()`, `write_fallback_questions()`), with the time base in [python_app/main.py](../python_app/main.py) (`handle_sample()`, `handle_bpm()`, `current_time_s()`) and the save flow in `PolygraphApp.save_files()`.
 
+## Two-hand examinations
+
+Each examination saves `<stem>_right_voltage.csv`, `<stem>_right_bpm.csv`, `<stem>_left_voltage.csv`, and `<stem>_left_bpm.csv` in the existing measurements folder. The shared `questions.csv` still uses `<stem>` without a hand suffix and keeps the existing columns. Questions 1–3 are baseline. Questions 4–8 come from the adult or child set. The rows record the exact Hebrew wording and all three marks for each answered question.
+
+Both hands and the question marks use the PC's active session clock for `time_s`. That clock pauses at the last valid GSR sample when neither board is streaming, and resumes with the first valid GSR sample from either board. One disconnected hand produces no rows while the other hand keeps recording. The voltage and BPM files also retain `pc_time_s` (receive time including pauses) and `arduino_time_us` (the board's original sample clock).
+
+Opening either hand's voltage file loads its partner when present. Right / Left selects the signal traces on a common time axis, and Question start, Question end, and Answer independently control the shared marks. The automatic PNG shows the right hand. Manual PNG exports include the selected hand in the filename.
+
+## Legacy single-hand examinations
+
+The timing and filenames below describe original v1.4 single-hand recordings, which the updated app can still open. The CSV column definitions and shared question file behavior also apply to two-hand recordings, with the time scale described above.
+
 **In short:** each examination produces two spreadsheet files of its own with the same name prefix: one holds the skin-conductance signal (500 rows per second) and one holds the heart rate (one row per second). Its questions and answers are added as rows to one shared file, `questions.csv`, which collects the questions of every examination. All times are in seconds since that examination's recording started, on one shared clock, so the files can be lined up. The `file_name` column of `questions.csv` says which examination a row belongs to.
 
 ## Where and how files are named
@@ -21,16 +33,16 @@ questions.csv                                      shared: one row per answered 
 
 ## When an examination is saved
 
-An examination is saved **only when the operator finishes it**: the last question is answered, the question-phase timer runs out, **Finish examination (F)** is confirmed, or **End examination** is pressed in the "Connection lost" window, which finishes the same way as F. The operator then classifies every answer as Truth or Lie, and the files are written as soon as the last answer is classified. Older versions saved `_PARTIAL` files after a connection loss or when the window was closed; that no longer happens.
+An examination is saved **only when the operator finishes it**: the last question is answered, the five-question countdown runs out, **Finish examination (F)** is confirmed, or **End examination** is pressed in the "Connection lost" window, which finishes the same way as F. The app marks answered baseline questions as Truth. The operator classifies answered questions from question 4 onward, then the app saves. If only baseline questions were answered, the app saves immediately. Older versions saved `_PARTIAL` files after a connection loss or when the window was closed; that no longer happens.
 
 - A question that was started but not answered when the examination is finished is left out, after the app asks for confirmation.
 - If no question was answered, nothing is saved: the app says "No questions were answered, so nothing was saved." and returns to the setup screen.
-- Closing the window during the rest period, the questions or the Truth/Lie classification asks "The examination will be discarded. Quit anyway?". **Yes** quits without writing anything; **No** returns to the examination.
+- Closing the window during the questions or the Truth/Lie classification asks "The examination will be discarded. Quit anyway?". **Yes** quits without writing anything; **No** returns to the examination.
 
 After saving, the app shows the examination graph beside the summary table (`graph_view.py`, drawn by `plotting.py`): skin conductance (`conductance_us`, µS) in the top panel and heart rate in the bottom panel, on a shared time axis.
 
 - Each question can be marked on both panels at its question start mark (dotted line), question end mark (dashed) and answer mark (solid). Three check boxes above the graph switch each kind on and off; only the question end mark is shown at first.
-- Lines are coloured by the truth classification (green Truth, red Lie, grey otherwise). Each question is labelled once, `Question <n> — <answer_truth>`, on the latest mark kind shown.
+- Baseline marks in two-hand graphs are green and labelled `Baseline question <n>`. Other marks are green for Truth, red for Lie, and grey when unclassified. Each question is labelled once on the latest mark kind shown.
 - Questions come from the rows of `questions.csv` whose `file_name` is the recording's stem, or from `<stem>_questions.csv` if there are none there. With no questions the graph is drawn without marks.
 - The default view is saved automatically as `<stem>_plot.png` (150 dpi). **Save PNG** saves the current view as `<stem>_plot_<kinds>.png` (for example `_plot_start-end-answer.png`, or `_plot_no-marks.png`) and never overwrites `<stem>_plot.png`.
 - **Open recording…** on the setup screen (and on the connecting and connection-error screens, so no Arduino is needed) shows the same view for any saved `*_voltage.csv`. Only files in the current format can be opened (they need the `conductance_us` column).
@@ -99,7 +111,7 @@ Each question has three moments, its **marks** (see [GLOSSARY.md](../GLOSSARY.md
 | `question_number` | Position in the question list | 1, 2, 3, … | `len(questions) + 1` at the start mark. A question reopened with Backspace keeps its number and its start and end marks. |
 | `question_text` | The wording that was asked | text | `questions[question_number − 1]` from `config.toml` at save time |
 | `subject_answer` | What the visitor answered | `Yes`, `No`, `Undefined` (`ANSWER_CHOICES`, keys 1/2/3) | set when the answer key is pressed |
-| `answer_truth` | Operator's truth classification after the examination | `Truth`, `Lie` | set on the classification screen (keys 1/2) |
+| `answer_truth` | Truth classification | `Truth`, `Lie` | set automatically to `Truth` for baseline questions in new recordings, and on the classification screen (keys 1/2) for later questions |
 | `detected_truth` | The polygraph's own detection | empty | Reserved for a detection algorithm; always empty for now. |
 | `question_start_time_s` | Question start mark | s, Arduino-based scale | `current_time_s()` at the first Space |
 | `question_end_time_s` | Question end mark | s, Arduino-based scale | `current_time_s()` at the second Space |

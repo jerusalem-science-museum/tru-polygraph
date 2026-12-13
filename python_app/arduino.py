@@ -18,6 +18,7 @@ from serial import SerialException
 from serial.tools import list_ports
 
 BAUD_RATE = 115200
+HANDS = ("right", "left")
 ADC_MAX = 1023
 SAMPLE_RATE_HZ = 500.0  # Nominal GSR sample rate of the sketch.
 BPM_STATES = ("NO_FINGER", "SETTLING", "ACQUIRING", "LOCKED", "NO_SENSOR")

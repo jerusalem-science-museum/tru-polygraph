@@ -36,7 +36,7 @@ jobs:
 
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
           cache: pip
           cache-dependency-path: python_app/requirements.txt
 
@@ -52,7 +52,7 @@ jobs:
 
       - name: Write version file
         shell: bash
-        run: echo "VERSION = \"$TAG\"" > python_app/_version.py
+        run: python -c 'import os; print("VERSION = " + repr(os.environ["TAG"]))' > python_app/_version.py
 
       - name: Build with PyInstaller
         shell: bash
@@ -67,6 +67,23 @@ jobs:
       - name: Upload asset to release
         shell: bash
         run: gh release upload "$TAG" "dist/$ASSET" --clobber
+
+      - name: Upload Windows ZIP with source and app
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          ZIP="dist/${ASSET%.exe}.zip"
+          git archive --format=zip --output="$ZIP" HEAD
+          python - "$ZIP" "dist/$ASSET" <<'PY'
+          import sys
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile
+
+          zip_path, exe = map(Path, sys.argv[1:])
+          with ZipFile(zip_path, "a", compression=ZIP_DEFLATED) as archive:
+              archive.write(exe, exe.name)
+          PY
+          gh release upload "$TAG" "$ZIP" --clobber
 
   firmware:
     name: Package Arduino sketch

@@ -1,6 +1,6 @@
 """Examination records and the CSV files an examination is saved to.
 
-Each finished examination writes two files of its own, <stem>_voltage.csv and <stem>_bpm.csv,
+Each finished examination writes a voltage and a BPM CSV for each hand,
 and appends its questions to the shared questions.csv (or, if that file can't be written,
 to a fallback <stem>_questions.csv). This module has no GUI: main.py decides what to do when
 the shared file can't be written.
@@ -12,6 +12,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 from typing import Sequence
 
@@ -23,11 +24,11 @@ SHARED_QUESTIONS_FILENAME = "questions.csv"
 
 # Columns of the shared questions file (and of a per-examination fallback file
 # <stem>_questions.csv, written when the shared file is locked). Times are on the
-# Arduino-based scale, seconds since that examination's recording start.
+# examination's time scale in seconds. Dual-hand recordings exclude shared outages.
 QUESTIONS_COLUMNS = [
     "file_name",  # Examination stem <subject>_<YYYY-MM-DD>_<HH-MM-SS>; its files are <stem>_voltage.csv etc.
     "question_number",
-    "question_text",  # Wording at examination time, from config.toml.
+    "question_text",  # Exact wording displayed during the examination.
     "subject_answer",  # Yes / No / Undefined (ANSWER_CHOICES).
     "answer_truth",  # Operator's truth classification: Truth / Lie.
     "detected_truth",  # Polygraph's detection: Truth / Lie; empty until there is an algorithm.
@@ -43,16 +44,17 @@ class QuestionsFileMismatch(ValueError):
 
 @dataclass
 class Sample:
-    elapsed_s: float  # Arduino-based time since recording start.
+    elapsed_s: float  # Active session time since recording start.
     pc_time_s: float  # PC receive time since recording start (reference only).
     arduino_time_us: int  # Raw 32-bit micros() value as sent by the Arduino.
     raw_adc: int
     voltage_v: float
+    connection_segment: int = 0
 
 
 @dataclass
 class BpmReading:
-    time_s: float  # Arduino-based time since recording start.
+    time_s: float  # Active session time since recording start.
     pc_time_s: float  # PC receive time since recording start.
     arduino_time_us: int  # Raw 32-bit micros() value as sent by the Arduino.
     bpm: int  # 0 when not locked.
@@ -61,7 +63,7 @@ class BpmReading:
 
 @dataclass
 class Question:
-    """One question and its three marks, in Arduino-based seconds since recording start."""
+    """One question and its three marks, in active seconds since recording start."""
 
     number: int
     start_time_s: float  # Question start mark: first Space, the operator starts asking.
@@ -89,11 +91,14 @@ def save_examination(
     voltage_path = folder / f"{file_stem}_voltage.csv"
     bpm_path = folder / f"{file_stem}_bpm.csv"
 
-    filtered_voltages = gsr_filters.clean_recording(
-        [sample.voltage_v for sample in samples],
-        SAMPLE_RATE_HZ,
-        [sample.arduino_time_us for sample in samples],
-    )
+    filtered_voltages = []
+    for _, segment in groupby(samples, key=lambda sample: sample.connection_segment):
+        rows = list(segment)
+        filtered_voltages.extend(gsr_filters.clean_recording(
+            [sample.voltage_v for sample in rows],
+            SAMPLE_RATE_HZ,
+            [sample.arduino_time_us for sample in rows],
+        ))
     conductances = gsr_filters.conductance_us(filtered_voltages)
 
     with voltage_path.open("w", newline="", encoding="utf-8-sig") as file:
